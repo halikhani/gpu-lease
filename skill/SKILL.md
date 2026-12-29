@@ -48,7 +48,7 @@ run = "python train.py --config big.yaml --out results"
 needs = {min_gpu_gb = 80}
 ```
 - Fill it from what really works: test `setup`, `env`, `check` and `run` here first where possible. `run` must stop with an error code on failure and write everything worth keeping into `results`, best with a checkpoint on SIGTERM.
-- `$GL recipe DIR` checks it and shows copy size, fitting types and prices, for free. Look at the size: exclude what is not needed.
+- `$GL recipe DIR` checks it and shows copy size, fitting types and prices, for free. Look at the size: exclude what is not needed. Fix every link warning: that data would be missing there.
 - `$GL up DIR TYPE --max-hours H --max-usd U` in the background does everything and terminates at the end (`--keep` if the user wants to look first; `--auto` if the preferences allow it). Claude must stay open until it prints `job started`; then `$GL wait NAME`.
 - Exit code 81: setup failed. 82: check failed. The instance stays 30 minutes: fix it here, then `$GL rerun DIR NAME --from setup|check|run`. It copies the project again. Exit code 6: copying failed, the instance is up, use `rerun`.
 - Results come to `cloud-results/NAME/` in the project; `.git`, virtual environments, `.env` and key files are not copied. Do not get around that; if the run needs a secret, ask the user.

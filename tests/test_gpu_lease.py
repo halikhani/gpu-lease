@@ -200,6 +200,12 @@ def recipe_failure_and_rerun():
     w = s.run("wait", n).stdout; assert "exit code 82" in w and "check FAILED" in w and s.up(), w
     time.sleep(1.1); (p / "code.txt").write_text("v2"); r = s.run("rerun", str(p), n, "--from", "check"); assert r.returncode == 0 and "setup ->" not in r.stdout, r; w = s.run("wait", n); assert "closed" in w.stdout and not s.up(), (r, w, s.launches, (s.d / "state/events.log").read_text()); assert s.launches == 1
     assert (p / f"cloud-results/{n}/out/r.txt").read_text() == "fast v2d\n"
+def recipe_links():
+    s = Sim(); p = project(s); (p / "sub").mkdir(); (p / "sub/ok").symlink_to("../code.txt"); up = lambda *x: s.run("up", str(p), "gpu_1x_x", *UP, str(s.d / "id"), *x)
+    assert "WARNING" not in s.run("recipe", str(p)).stdout; (p / "in").symlink_to(s.d / "data"); assert "WARNING" not in s.run("recipe", str(p)).stdout            # 'in' is filled by its own copy entry
+    (p / "big").symlink_to(s.d / "data"); r = up(); assert r.returncode == 1 and "WARNING: big" in r.stdout and s.launches == 0, r
+    (s.remote / "my-proj").mkdir(); (s.remote / "my-proj/in").symlink_to("/gone"); r = up("--ignore-links"); assert r.returncode == 0, r; n = s.leases()[0]["name"]; assert "closed" in s.run("wait", n).stdout
+    assert (p / f"cloud-results/{n}/out/r.txt").read_text() == "fast v1d\n" and not (s.remote / "my-proj/in").is_symlink()
 def recipe_mistakes():
     s = Sim(); p = project(s); f = p / "gpu-lease.toml"; good = f.read_text(); up = lambda: s.run("up", str(p), "gpu_1x_x", *UP, str(s.d / "id"))
     for bad, msg in ((good + 'rnu = "x"', "unknown entry"), (good.replace('["out"]', '["../out"]'), "inside the project"), (good.replace("../data", "../nope"), "not there"), (good.replace("../data", "~/.ssh"), "refusing"),

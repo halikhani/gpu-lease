@@ -1,5 +1,5 @@
 """Recipes: a gpu-lease.toml in a project says what to copy, how to set up, check and run, and what to keep."""
-import re, shlex, tomllib
+import fnmatch, os, re, shlex, tomllib
 from pathlib import Path
 
 STAGES = ("setup", "check", "run")
@@ -54,8 +54,32 @@ def load(path, variant=None):
     return r
 
 
-def excludes(r):
-    return [f"--exclude={x}" for x in SKIP + r.get("exclude", [])] + [f"--exclude=/{x}" for x in r["results"]]
+def _covered(r, src, to):
+    """Places under this source that another copy entry fills: that entry wins."""
+    rel = [os.path.relpath(t, to) for s, t in r["sources"] if (s, t) != (src, to)]
+    return [x for x in rel if x != "." and not x.startswith("..")]
+
+
+def excludes(r, src, to):
+    return [f"--exclude={x}" for x in SKIP + r.get("exclude", [])] + [f"--exclude=/{x}" for x in r["results"] + _covered(r, src, to)]
+
+
+def broken_links(r):
+    """Links that will point nowhere on the instance, as (link, target)."""
+    out = []
+    for src, to in r["sources"]:
+        if not src.is_dir(): continue
+        skip = SKIP + r.get("exclude", []); fixed = r["results"] + _covered(r, src, to)
+        for d, dirs, files in os.walk(src):
+            rel = lambda n: os.path.relpath(os.path.join(d, n), src)
+            keep = lambda n: rel(n) not in fixed and not any(fnmatch.fnmatch(n, x.strip("/")) or fnmatch.fnmatch(rel(n), x.strip("/")) for x in skip)
+            dirs[:] = [n for n in dirs if keep(n)]
+            for n in dirs + [f for f in files if keep(f)]:
+                p = os.path.join(d, n)
+                if os.path.islink(p):
+                    t = os.readlink(p); full = os.path.normpath(os.path.join(d, t))
+                    if os.path.isabs(t) or not (full + "/").startswith(f"{src}/"): out.append((rel(n), t))
+    return out
 
 
 def script(r, first="setup"):

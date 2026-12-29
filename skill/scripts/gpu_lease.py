@@ -528,10 +528,10 @@ def upload(r, l=None):
     """Copy the project to the instance. Without a lease: only count (files, bytes)."""
     files = size = 0
     if l:
-        dirs = sorted({str(Path(r["dir"]) / (to if src.is_dir() else Path(to).parent)) for src, to in r["sources"]} | {r["dir"]}); m = ssh(l, "mkdir -p " + shlex.join(dirs))
+        dirs = sorted({str(Path(r["dir"]) / (to if src.is_dir() else Path(to).parent)) for src, to in r["sources"]} | {r["dir"]}); m = ssh(l, "".join(f"[ ! -L {shlex.quote(d)} ] || rm {shlex.quote(d)}; " for d in dirs) + "mkdir -p " + shlex.join(dirs))      # a link from an earlier copy is in the way
         if m.returncode: die(f"cannot make folders on {l['name']}: {m.stderr.strip()}. The instance is still up", 6)
     for src, to in r["sources"]:
-        dst = f"{r['dir']}/{to}" + ("/" if src.is_dir() else ""); cmd = ["rsync", "-a", *recipe.excludes(r)]
+        dst = f"{r['dir']}/{to}" + ("/" if src.is_dir() else ""); cmd = ["rsync", "-a", *recipe.excludes(r, src, to)]
         cmd += ["-z", "--partial", "-e", shlex.join(["ssh", *ssh_opts(l)])] if l else ["-n", "--stats"]
         try: x = subprocess.run([*cmd, f"{src}/" if src.is_dir() else str(src), f"{host(l)}:{dst}" if l else "/nonexistent-gpu-lease/"], text=True, capture_output=True, stdin=subprocess.DEVNULL,
                                 timeout=max(1, l["deadline"] - time.time()) if l else 300, env={**os.environ, "LC_ALL": "C"})
@@ -543,10 +543,18 @@ def upload(r, l=None):
     return files, size
 
 
+def warn_links(r):
+    bad = recipe.broken_links(r)
+    for link, target in bad[:10]: print(f"WARNING: {link} is a link to {target}, which will not exist on the instance. Add it to 'copy', {{from = \"{target}\", to = \"{link}\"}}, or to 'exclude'")
+    if len(bad) > 10: print(f"WARNING: and {len(bad) - 10} more such links")
+    return bad
+
+
 def cmd_recipe(a):
     r = load_recipe(a); n = r["needs"]; files, size = upload(r)
     print(f"{r['name']}" + (f", variant {r['variant']}" if r["variant"] else f", variants: {', '.join(r['variants'])}" if r["variants"] else ""))
     print(f"copy: {files} files, {size / 1e9:.2f} GB, from " + ", ".join(str(s) for s, _ in r["sources"]))
+    warn_links(r)
     for k in ("env", *recipe.STAGES): print(f"{k}: {r[k].strip()}" if r.get(k) else f"{k}: -")
     print(f"results: {', '.join(r['results'])} -> {r['root'] / recipe.OUT}/NAME/\nhours: {r.get('hours', 'not given')}\nneeds: {', '.join(f'{k} {v}' for k, v in n.items()) or 'not given'}\n\nfree now:")
     show_types(a, lambda t: not misfit(t, n) and t["regions"], r.get("hours"))
@@ -569,6 +577,7 @@ def send(r, l, first, keep):
 
 def cmd_up(a):
     r = load_recipe(a); n = r["needs"]; upload(r)                       # every local problem shows before money is spent
+    if warn_links(r) and not a.ignore_links: die("nothing was launched. Fix the links above in the recipe, or use --ignore-links if the run does not need them")
     t = next((t for t in provider(a).types() if t["name"] == a.type), None) or die(f"unknown type {a.type}; see 'types --all'")
     if misfit(t, n): die("recipe: " + misfit(t, n))
     a.name = r["name"]; a.image = a.image or n.get("image"); a.filesystem = a.filesystem or n.get("filesystem")
@@ -685,6 +694,7 @@ def main():
     q = add("recipe", cmd_recipe, "check a recipe and show what it would do, with prices; starts nothing"); from_recipe(q)
     q = add("up", cmd_up, "launch, copy the project, set up, check, run, save, terminate: all from a recipe"); from_recipe(q); q.add_argument("type"); limits(q, False); renting(q)
     q.add_argument("--keep", action="store_true", help="do not terminate after the run")
+    q.add_argument("--ignore-links", action="store_true", help="launch although some links will be broken there")
     q = add("rerun", cmd_rerun, "copy the project again and run on an instance that is already up"); from_recipe(q); q.add_argument("name"); q.add_argument("--from", dest="start", choices=recipe.STAGES, default="setup")
     q.add_argument("--keep", action="store_true", help="do not terminate after the run")
     q = add("adopt", cmd_adopt, "put a limit on an instance that was started by hand"); q.add_argument("id"); limits(q)

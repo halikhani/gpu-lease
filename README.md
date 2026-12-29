@@ -46,7 +46,7 @@ $GL recipe .                                             # checks it, shows copy
 $GL up . gpu_1x_a10 --max-hours 4 --max-usd 6            # launch, copy, setup, check, run, save, terminate
 $GL rerun . NAME --from check                            # after a failure: copy the fixed code and go on there
 ```
-Results land in `cloud-results/NAME/`, a new folder for each rental. `.git`, virtual environments, `.env` and key files are never copied. Links inside the project are copied as links, so name data outside it under `copy`. A small example is in `examples/hello-gpu`.
+Results land in `cloud-results/NAME/`, a new folder for each rental. `.git`, virtual environments, `.env` and key files are never copied. If a link points outside the project, `recipe` and `up` say so before anything is launched; name such data under `copy`. A small example is in `examples/hello-gpu`.
 
 A recipe runs commands on your instance and copies files to it: read one you did not write before using it.
 
