@@ -1,0 +1,6 @@
+#!/bin/bash
+# Fake ssh: runs the command here, with HOME set to a folder that plays the instance.
+[ -n "$FAKE_SSH_LOG" ] && printf '%s ' "$@" | tr '\n' ' ' >> "$FAKE_SSH_LOG" && echo >> "$FAKE_SSH_LOG"
+while [ $# -gt 0 ]; do case $1 in -i|-o|-l|-p) shift 2;; -*) shift;; *) break;; esac; done
+shift; [ -e "$FAKE_REMOTE/DOWN" ] && exit 255
+cd "$FAKE_REMOTE" && HOME=$FAKE_REMOTE exec bash -c "$*"
