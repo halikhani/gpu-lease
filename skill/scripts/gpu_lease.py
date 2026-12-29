@@ -8,7 +8,7 @@ even if no agent session is open. See ../SKILL.md. Standard library only.
 import argparse, datetime, fcntl, json, os, re, secrets, shlex, subprocess, sys, time
 from getpass import getpass
 from pathlib import Path
-import providers
+import providers, recipe
 from providers import ApiError, CONFIG, NAP, NoCapacity
 
 E = os.environ.get
@@ -123,13 +123,14 @@ def rsync(l, src, dst, until, *extra):
     except (subprocess.TimeoutExpired, OSError) as e: return False, type(e).__name__
 
 
-def save_results(l, seconds):
+def save_results(l, seconds, empty_ok=False):
     """Copy every registered folder, then compare checksums. True only if every folder is identical here."""
     until, ok = time.time() + seconds, True
     if not l.get("ip"): return not l["pulls"]
     rsync(l, "gpu_lease_job.*", HOME / f"{l['name']}-job", min(until, time.time() + 60))       # log and exit code of 'job', if any
     for remote, local in l["pulls"]:
         n = ssh(l, f"find {shlex.quote(remote)}/ -type f | wc -l", max(1, min(60, until - time.time()))).stdout.strip()
+        if n == "0" and empty_ok: note(l["name"], f"nothing to save in {remote}"); continue
         if n == "0": note(l["name"], f"NOT SAVED: {remote} is missing or has no files on the instance"); ok = False; continue
         for dst in (local, str(HOME / "rescue" / l["name"] / remote.strip("/").replace("/", "_"))):   # second place: local disk
             good, msg = rsync(l, remote.rstrip("/") + "/", dst, until, "--partial")
@@ -147,7 +148,7 @@ def stop_job(l):
     r = ssh(l, f"""p=$(cat gpu_lease_job.pid 2>/dev/null)
 if [ -z "$p" ] || [ -e gpu_lease_job.exit ] || ! grep -qa gpu_lease_job /proc/$p/cmdline 2>/dev/null; then exit; fi
 kill -TERM -- -$p
-for i in $(seq {STOP}); do [ -e gpu_lease_job.exit ] && echo ended && exit; sleep 1; done
+for i in $(seq {STOP}); do pgrep -g $p > /dev/null || {{ echo ended; exit; }}; sleep 1; done
 kill -KILL -- -$p; echo "was killed after {STOP} s" """, STOP + 30)
     if r.stdout.strip(): note(l["name"], f"time is nearly up, stop signal sent: the job {r.stdout.strip()}")
 
@@ -239,7 +240,7 @@ def watch_once(l, gone, failed_at, told):
             failed_at = failed_at or now
             if told != code: note(name, f"job FAILED with exit code {code}; instance kept {HOLD / 60:.0f} min for a fix")
             if now - failed_at < HOLD: return l, gone, failed_at, code, False
-        if save_results(l, max(60, l["deadline"] - time.time())):
+        if save_results(l, max(60, l["deadline"] - time.time()), empty_ok=code != "0"):
             r = ssh(l, "cat gpu_lease_job.exit 2>/dev/null")                     # a new job may have started meanwhile
             try: l = read_lease(name)
             except (OSError, ValueError): pass
@@ -298,15 +299,90 @@ def cmd_setup(a):
     os.replace(t, p.key_file); print(f"Saved in {p.key_file}. The key works: {len(p.instances())} instance(s) running")
 
 
-def cmd_types(a):
-    def fits(t):                              # an unknown size is shown, never hidden
-        return ((t["regions"] or a.all) and a.filter.lower() in (t["name"] + t["about"]).lower() and (t.get("gpu_gb") or 1e9) >= a.min_gpu_gb
-                and (not a.gpus or t.get("gpus") in (None, a.gpus)) and (not a.arch or t["arch"] == a.arch))
+# ---------- the user's preferences ----------
+PREFS = CONFIG / "prefs.json"
+
+
+def used(b):
+    """Money the budget has spent or promised: closed rentals at their cost, open ones at their maximum. Also the number of open ones."""
+    good, bad = leases()
+    if bad: die(f"cannot add up the budget, damaged lease file(s): {', '.join(bad)}")
+    mine = [l for l in good if l.get("auto") and l["start"] >= b["created"]]
+    is_open = [l for l in mine if l["state"] != "closed"]
+    return (sum(cost(l) for l in mine if l["state"] == "closed" and l.get("id"))
+            + sum(max(cost(l), l["cents"] / 100 * (last_moment(l) - l["start"]) / 3600) for l in is_open)), len(is_open)
+
+
+def check_budget(type, rental_usd, extra_usd, new=True):
+    """Stop unless the user's standing budget covers this. Call it with the budget lock held."""
+    try: b = json.loads(PREFS.read_text())
+    except FileNotFoundError: b = {}
+    except ValueError: die(f"{PREFS} is damaged; set the preferences again with the user", 5)
+    if not b.get("total"): die("the preferences say: ask before every launch", 5)
+    spent, n = used(b)
+    why = ("it ended " + stamp(b["until"]) if time.time() > b["until"] else
+           f"{type} is not one of the allowed types ({', '.join(b['types'])})" if b.get("types") and not any(x in type for x in b["types"]) else
+           f"this rental can cost ${rental_usd:.2f}, the limit is ${b['per_rental']:.2f}" if rental_usd > b["per_rental"] + 0.005 else
+           f"${b['total'] - spent:.2f} is left, this can cost ${extra_usd:.2f}" if spent + extra_usd > b["total"] + 0.005 else
+           f"{n} rental(s) already open, the limit is {b['max_open']}" if new and n >= b["max_open"] else None)
+    if why: die(f"outside the user's limits: {why}. Ask the user", 5)
+
+
+class budget_lock:                            # two agents must not spend the same money
+    def __enter__(self): self.f = open(HOME / "budget.wlock", "w"); fcntl.flock(self.f, fcntl.LOCK_EX)
+    def __exit__(self, *a): self.f.close()
+
+
+def describe(b):
+    if b.get("total"):
+        spent, n = used(b); ended = time.time() > b["until"]
+        yield "Launching: " + ("the period has ENDED, so ask every time" if ended else "WITHOUT ASKING, inside these limits")
+        yield f"  ${b['total']:.2f} in total until {stamp(b['until'])} (${spent:.2f} spent or promised so far), ${b['per_rental']:.2f} per rental, {b['max_open']} at a time ({n} open)"
+    else: yield "Launching: ask every time"
+    yield "GPU types: " + (", ".join(b.get("types") or []) or "any")
+    yield "After the job: " + ("keep the instance until the user has looked, or the time limit" if b.get("after_job") == "keep" else "save the results and terminate")
+    yield f"Reserve time if results are not saved at the limit: {b.get('reserve', 0):g} min"
+    if b.get("note"): yield "Note: " + b["note"]
+
+
+def cmd_prefs(a):
+    try: b = json.loads(PREFS.read_text())
+    except FileNotFoundError: b = {}
+    except ValueError: print(f"{PREFS} was damaged, starting again"); b = {}
+    asked = [a.ask, a.total, a.days, a.per_rental, a.max_open, a.types, a.after_job, a.reserve_minutes, a.note]
+    if all(x in (None, False) for x in asked):
+        print("\n".join(describe(b))); return
+    if a.ask and (a.total or a.days): die("--ask cannot be combined with --total or --days")
+    if any(x is not None and x <= 0 for x in (a.total, a.days, a.per_rental, a.max_open)) or (a.reserve_minutes or 0) < 0: die("limits must be above 0")
+    if a.ask:
+        for k in ("total", "until", "created"): b.pop(k, None)
+    if a.total or a.days:                     # a new total or period starts a new count
+        if not (a.total or b.get("total")): die("--days needs --total")
+        now = time.time(); b.update(total=a.total or b["total"], created=now, until=now + (a.days or 7) * 86400)
+    if a.per_rental: b["per_rental"] = a.per_rental
+    if a.max_open: b["max_open"] = a.max_open
+    if a.types is not None: b["types"] = [t.strip() for t in a.types.split(",") if t.strip() not in ("", "any")]
+    if a.after_job: b["after_job"] = a.after_job
+    if a.reserve_minutes is not None: b["reserve"] = a.reserve_minutes
+    if a.note is not None: b["note"] = a.note
+    if b.get("total"): b["per_rental"] = min(b.get("per_rental") or b["total"], b["total"]); b.setdefault("max_open", 1)
+    print("\n".join(describe(b)))
+    if not a.confirmed: print("NOT SAVED. Show this to the user; after their yes, run the same command with --confirmed"); return
+    CONFIG.mkdir(parents=True, exist_ok=True, mode=0o700); t = PREFS.with_suffix(".tmp"); t.write_text(json.dumps(b, indent=1)); os.replace(t, PREFS); print("SAVED")
+
+
+def show_types(a, fits, hours=None, usd=None):
     found = sorted(filter(fits, provider(a).types()), key=lambda t: t["cents"])
     for t in found:
         size = f"{t.get('gpus') or '?'}x{t.get('gpu_gb') or '?'}GB {t.get('vcpus') or '?'}cpu {t.get('ram_gb') or '?'}GB-ram {t.get('disk_gb') or '?'}GB-disk {t['arch']}"
-        print(f"{t['name']:28} ${t['cents'] / 100:6.2f}/h  {t['about']:32} {size:52}" + (f" {a.max_usd * 100 / t['cents']:5.1f}h for ${a.max_usd:g} " if a.max_usd else " ") + (", ".join(t["regions"]) or "NO CAPACITY"))
-    if not found: print("nothing fits" + ("" if a.all else "; --all also shows types with no free capacity"))
+        print(f"{t['name']:28} ${t['cents'] / 100:6.2f}/h  {t['about']:32} {size:52}" + (f" {usd * 100 / t['cents']:5.1f}h for ${usd:g} " if usd else f" ${t['cents'] / 100 * hours:.2f} for {hours:g}h " if hours else " ")
+              + (", ".join(t["regions"]) or "NO CAPACITY"))
+    if not found: print("nothing fits, or no free capacity (see 'types --all')")
+
+
+def cmd_types(a):
+    n = {"min_gpu_gb": a.min_gpu_gb, "gpus": a.gpus, "arch": a.arch}
+    show_types(a, lambda t: (t["regions"] or a.all) and a.filter.lower() in (t["name"] + t["about"]).lower() and not misfit(t, n), usd=a.max_usd)
 
 
 def cmd_images(a):
@@ -339,8 +415,9 @@ def pick(a):
 
 def cmd_launch(a):
     p = provider(a); t, regions = pick(a); cents = t["cents"]; check_money(cents, a.max_hours, a.max_usd, a.reserve_minutes)
-    pulls = [parse_pull(x) for x in a.pull]
     name = f"{a.name}-{secrets.token_hex(2)}"; lease_path(name)
+    pulls = [parse_pull(x.replace("{name}", name)) for x in a.pull]
+    if a.auto and not pulls: die("--auto needs at least one --pull folder, so results are never lost silently")
     if a.filesystem:
         fs = next((f for f in p.filesystems() if f["name"] == a.filesystem), None) or die(f"no filesystem {a.filesystem}")
         if a.region and a.region != fs["region"]: die(f"filesystem {a.filesystem} is in {fs['region']}")
@@ -359,8 +436,11 @@ def cmd_launch(a):
         for region in regions:
             now = time.time()
             l = {"name": name, "provider": p.name, "id": None, "ip": None, "state": "launching", "type": a.type, "region": region, "cents": cents, "start": now,
-                 "deadline": now + a.max_hours * 3600, "max_usd": a.max_usd, "pulls": pulls, "finish_after_job": False, "reserve": a.reserve_minutes, "ssh_key": os.path.expanduser(a.ssh_key)}
-            write_lease(l)
+                 "deadline": now + a.max_hours * 3600, "max_usd": a.max_usd, "pulls": pulls, "finish_after_job": False, "reserve": a.reserve_minutes, "ssh_key": os.path.expanduser(a.ssh_key), "auto": a.auto}
+            if a.auto:
+                usd = cents / 100 * (a.max_hours + a.reserve_minutes / 60)
+                with budget_lock(): lease_path(name).unlink(missing_ok=True); check_budget(a.type, usd, usd); write_lease(l)
+            else: write_lease(l)
             if not start_watchdog(name): close(l, "watchdog did not start"); die("the watchdog did not start, so nothing was launched")
             try:
                 iid = p.launch(name, a.type, region, key, images and images[region], a.filesystem, stamp(l["deadline"]))
@@ -375,7 +455,7 @@ def cmd_launch(a):
                 die(f"no capacity for {a.type}" + (f" in {a.region}" if a.region else "") + "; nothing was launched", 4)
             time.sleep(3 * NAP); regions = fit(pick(a)[1])
     if not pulls: print("WARNING: no --pull folder: nothing is saved at the time limit. Add one with: pull NAME --add REMOTE=LOCAL")
-    wait_ready(l, a.boot_minutes)
+    return wait_ready(l, a.boot_minutes)
 
 
 def settle(l, e):
@@ -399,7 +479,7 @@ def wait_ready(l, minutes):
                 l = change(name, base=l, ready=True, **where(i))
                 subprocess.run(["ssh-keygen", "-R", i["ip"] if i["port"] == 22 else f"[{i['ip']}]:{i['port']}"], capture_output=True)   # addresses are reused; the old host key is void
             if ssh(l, "true").returncode == 0:
-                print(f"READY {name}  H={host(l)}{'' if l['port'] == 22 else ' port ' + str(l['port'])}  ${l['cents'] / 100:.2f}/h  limit {stamp(l['deadline'])} (${l['cents'] / 100 * (l['deadline'] - l['start'] + l.get('reserve', 0) * 60) / 3600:.2f} at most)"); return
+                print(f"READY {name}  H={host(l)}{'' if l['port'] == 22 else ' port ' + str(l['port'])}  ${l['cents'] / 100:.2f}/h  limit {stamp(l['deadline'])} (${l['cents'] / 100 * (l['deadline'] - l['start'] + l.get('reserve', 0) * 60) / 3600:.2f} at most)"); return l
         time.sleep(NAP)
     die(f"{name} is not reachable after {minutes} min. It is still billed: look at 'status', then 'finish {name} --discard'.", 3)
 
@@ -416,21 +496,92 @@ def cmd_adopt(a):
     note(l["name"], f"adopted {a.id}, limit {stamp(l['deadline'])} (cost counts from now)")
 
 
+def start_job(l, folder, command, then_finish, force=False):
+    name = l["name"]
+    if not force:
+        r = ssh(l, "if [ -e gpu_lease_job.sh ] && [ ! -e gpu_lease_job.exit ]; then echo busy; else echo free; fi")
+        if r.stdout.strip() != "free": die("a job is still running there (--force starts another anyway)" if r.stdout.strip() == "busy" else f"ssh failed: {r.stderr.strip()}")
+    start = ("rm -f gpu_lease_job.exit && cat > gpu_lease_job.sh && { setsid nohup bash -c 'trap : TERM; echo $$ > ~/gpu_lease_job.pid; bash ~/gpu_lease_job.sh > ~/gpu_lease_job.log 2>&1; "
+             "echo $? > ~/gpu_lease_job.tmp; mv ~/gpu_lease_job.tmp ~/gpu_lease_job.exit' < /dev/null > /dev/null 2>&1 & } && echo started")
+    r = ssh(l, start, stdin=f"cd {shlex.quote(folder)} || exit 97\n{command}\n")
+    if r.stdout.strip() != "started": die(f"the job did not start: {r.stderr.strip()}")
+    change(name, finish_after_job=then_finish)
+    if not start_watchdog(name): die("the job runs, but the watchdog does not", 3)
+    note(name, "job started" + (", the instance is saved and terminated when it ends" if then_finish else ""))
+    print(f"log on the instance: ~/gpu_lease_job.log. To be told when it ends: wait {name}")
+
+
 def cmd_job(a):
     l = need(a.name)
     if not l.get("ip"): die("the instance has no address yet")
     if a.then_finish and not l["pulls"] and not a.discard: die("no result folder registered: use pull NAME --add REMOTE=LOCAL first, or --discard")
-    if not a.force:
-        r = ssh(l, "if [ -e gpu_lease_job.sh ] && [ ! -e gpu_lease_job.exit ]; then echo busy; else echo free; fi")
-        if r.stdout.strip() != "free": die("a job is still running there (--force starts another anyway)" if r.stdout.strip() == "busy" else f"ssh failed: {r.stderr.strip()}")
-    start = ("rm -f gpu_lease_job.exit && cat > gpu_lease_job.sh && { setsid nohup bash -c 'trap : TERM; echo $$ > ~/gpu_lease_job.pid; bash ~/gpu_lease_job.sh > ~/gpu_lease_job.log 2>&1; echo $? > ~/gpu_lease_job.tmp; mv ~/gpu_lease_job.tmp ~/gpu_lease_job.exit' "
-             "< /dev/null > /dev/null 2>&1 & } && echo started")
-    r = ssh(l, start, stdin=f"cd {shlex.quote(a.dir)} || exit 97\n{a.command}\n")
-    if r.stdout.strip() != "started": die(f"the job did not start: {r.stderr.strip()}")
-    change(a.name, finish_after_job=a.then_finish)
-    if not start_watchdog(a.name): die("the job runs, but the watchdog does not", 3)
-    note(a.name, "job started" + (", the instance is saved and terminated when it ends" if a.then_finish else ""))
-    print(f"log on the instance: ~/gpu_lease_job.log. To be told when it ends: wait {a.name}")
+    start_job(l, a.dir, a.command, a.then_finish, a.force)
+
+
+# ---------- recipes ----------
+def load_recipe(a):
+    try: return recipe.load(a.recipe, a.variant)
+    except recipe.RecipeError as e: die(f"recipe: {e}")
+
+
+def upload(r, l=None):
+    """Copy the project to the instance. Without a lease: only count (files, bytes)."""
+    files = size = 0
+    if l:
+        dirs = sorted({str(Path(r["dir"]) / (to if src.is_dir() else Path(to).parent)) for src, to in r["sources"]} | {r["dir"]}); m = ssh(l, "mkdir -p " + shlex.join(dirs))
+        if m.returncode: die(f"cannot make folders on {l['name']}: {m.stderr.strip()}. The instance is still up", 6)
+    for src, to in r["sources"]:
+        dst = f"{r['dir']}/{to}" + ("/" if src.is_dir() else ""); cmd = ["rsync", "-a", *recipe.excludes(r)]
+        cmd += ["-z", "--partial", "-e", shlex.join(["ssh", *ssh_opts(l)])] if l else ["-n", "--stats"]
+        try: x = subprocess.run([*cmd, f"{src}/" if src.is_dir() else str(src), f"{host(l)}:{dst}" if l else "/nonexistent-gpu-lease/"], text=True, capture_output=True, stdin=subprocess.DEVNULL,
+                                timeout=max(1, l["deadline"] - time.time()) if l else 300, env={**os.environ, "LC_ALL": "C"})
+        except subprocess.TimeoutExpired: die(f"copying {src} took too long", 6)
+        if x.returncode: die(f"copying {src} failed: {x.stderr.strip()[-300:]}" + (f". {l['name']} is still up" if l else ""), 6)
+        if not l:
+            num = lambda p: int((re.search(p + r": ([\d,]+)", x.stdout) or [0, "0"])[1].replace(",", ""))
+            files += num("Number of regular files transferred"); size += num("Total transferred file size")
+    return files, size
+
+
+def cmd_recipe(a):
+    r = load_recipe(a); n = r["needs"]; files, size = upload(r)
+    print(f"{r['name']}" + (f", variant {r['variant']}" if r["variant"] else f", variants: {', '.join(r['variants'])}" if r["variants"] else ""))
+    print(f"copy: {files} files, {size / 1e9:.2f} GB, from " + ", ".join(str(s) for s, _ in r["sources"]))
+    for k in ("env", *recipe.STAGES): print(f"{k}: {r[k].strip()}" if r.get(k) else f"{k}: -")
+    print(f"results: {', '.join(r['results'])} -> {r['root'] / recipe.OUT}/NAME/\nhours: {r.get('hours', 'not given')}\nneeds: {', '.join(f'{k} {v}' for k, v in n.items()) or 'not given'}\n\nfree now:")
+    show_types(a, lambda t: not misfit(t, n) and t["regions"], r.get("hours"))
+
+
+def misfit(t, n):
+    """Why this type does not suit the recipe, or None. Unknown sizes are let through."""
+    return (f"needs {n['min_gpu_gb']} GB of GPU memory, {t['name']} has {t['gpu_gb']}" if t.get("gpu_gb") and t["gpu_gb"] < n.get("min_gpu_gb", 0) else
+            f"needs {n['min_disk_gb']} GB of disk, {t['name']} has {t['disk_gb']}" if t.get("disk_gb") and t["disk_gb"] < n.get("min_disk_gb", 0) else
+            f"needs {n['gpus']} GPU(s), {t['name']} has {t['gpus']}" if n.get("gpus") and t.get("gpus") not in (None, n["gpus"]) else
+            f"needs {n['arch']}, {t['name']} is {t['arch']}" if n.get("arch") and t["arch"] != n["arch"] else
+            f"only for types {', '.join(n['types'])}" if n.get("types") and not any(x in t["name"] for x in n["types"]) else None)
+
+
+def send(r, l, first, keep):
+    files, size = upload(r); print(f"copying {files} files, {size / 1e9:.2f} GB"); t = time.time(); upload(r, l); print(f"copied in {time.time() - t:.0f} s")
+    start_job(l, r["dir"], recipe.script(r, first), not keep)
+    print(f"stages: {' -> '.join(x for x in recipe.STAGES[recipe.STAGES.index(first):] if r.get(x))}. Results come to " + ", ".join(d for _, d in l["pulls"]))
+
+
+def cmd_up(a):
+    r = load_recipe(a); n = r["needs"]; upload(r)                       # every local problem shows before money is spent
+    t = next((t for t in provider(a).types() if t["name"] == a.type), None) or die(f"unknown type {a.type}; see 'types --all'")
+    if misfit(t, n): die("recipe: " + misfit(t, n))
+    a.name = r["name"]; a.image = a.image or n.get("image"); a.filesystem = a.filesystem or n.get("filesystem")
+    a.pull = [f"{r['dir']}/{x}={r['root'] / recipe.OUT}/{{name}}/{x}" for x in r["results"]]
+    send(r, cmd_launch(a), "setup", a.keep)
+
+
+def cmd_rerun(a):
+    r = load_recipe(a); l = need(a.name)
+    if not l.get("ip"): die("the instance has no address yet")
+    if ssh(l, "[ -e gpu_lease_job.sh ] && [ ! -e gpu_lease_job.exit ]").returncode == 0: die("a job is still running there")
+    have = [p[0] for p in l["pulls"]]; new = [[f"{r['dir']}/{x}", str(r["root"] / recipe.OUT / l["name"] / x)] for x in r["results"] if f"{r['dir']}/{x}" not in have]
+    l = change(a.name, pulls=l["pulls"] + new); send(r, l, a.start, a.keep)
 
 
 def cmd_wait(a):
@@ -440,7 +591,8 @@ def cmd_wait(a):
         if l["state"] == "closed": print(f"{a.name} closed: {l['reason']}, about ${cost(l):.2f}. Job log: {HOME / (a.name + '-job')}"); return
         if l.get("ip"):
             r = ssh(l, "cat gpu_lease_job.exit 2>/dev/null && tail -n 15 gpu_lease_job.log")
-            if r.returncode == 0 and r.stdout.strip() and (not l.get("finish_after_job") or r.stdout.split()[0] != "0"):
+            ending = l["pulls"] and time.time() >= l["deadline"] - save_time(l)          # the watchdog is saving and will close it
+            if r.returncode == 0 and r.stdout.strip() and not ending and (not l.get("finish_after_job") or r.stdout.split()[0] != "0"):
                 print("job ended, exit code " + r.stdout + ("" if l.get("finish_after_job") else f"\nThe instance is STILL RUNNING: finish {a.name}")); return
         time.sleep(max(POLL, 1))
 
@@ -453,7 +605,12 @@ def cmd_pull(a):
 
 def cmd_extend(a):
     l = need(a.name); hours = (l["deadline"] - l["start"]) / 3600 + a.hours; check_money(l["cents"], hours, a.max_usd, l.get("reserve", 0))
-    l = change(a.name, deadline=l["start"] + hours * 3600, max_usd=a.max_usd); start_watchdog(a.name)
+    new = {"deadline": l["start"] + hours * 3600, "max_usd": a.max_usd}
+    if a.auto:
+        if not l.get("auto"): die("the user approved this rental by hand, so only the user can extend it", 5)
+        with budget_lock(): check_budget(l["type"], l["cents"] / 100 * (hours + l.get("reserve", 0) / 60), l["cents"] / 100 * a.hours, new=False); l = change(a.name, **new)
+    else: l = change(a.name, **new)
+    start_watchdog(a.name)
     note(a.name, f"limit is now {stamp(l['deadline'])}, at most ${l['cents'] / 100 * (hours + l.get('reserve', 0) / 60):.2f} in total")
 
 
@@ -505,22 +662,31 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); s = p.add_subparsers(dest="cmd", required=True)
     def add(n, f, h):
         q = s.add_parser(n, help=h, description=h); q.set_defaults(f=f)
-        if n in ("setup", "types", "images", "filesystems", "launch", "adopt"):
+        if n in ("setup", "types", "images", "filesystems", "launch", "adopt", "recipe", "up"):
             q.add_argument("--provider", default=E("GPU_LEASE_PROVIDER") or SETTINGS.get("provider") or "lambda_cloud", choices=providers.names())
         return q
-    def limits(q):
+    def limits(q, named=True):
         q.add_argument("--max-hours", type=float, required=True); q.add_argument("--max-usd", type=float, required=True, help="the total the user agreed to")
-        q.add_argument("--name", default="gpu", help="short neutral label"); q.add_argument("--pull", action="append", default=[], metavar="REMOTE=LOCAL", help="result folder to save before terminating (repeatable)")
-        q.add_argument("--reserve-minutes", type=float, default=0, help="extra time after the limit, used only if results are not saved yet; counts toward --max-usd")
+        if named:
+            q.add_argument("--name", default="gpu", help="short neutral label"); q.add_argument("--pull", action="append", default=[], metavar="REMOTE=LOCAL", help="result folder to save before terminating (repeatable)")
+        q.add_argument("--reserve-minutes", type=float, default=None, help="extra time after the limit, used only if results are not saved yet; counts toward --max-usd")
         q.add_argument("--ssh-key", default="~/.ssh/id_ed25519")
     add("setup", cmd_setup, "store the API key (run by the user, in their own terminal)")
     q = add("types", cmd_types, "prices and free capacity now"); q.add_argument("filter", nargs="?", default=""); q.add_argument("--all", action="store_true", help="also types with no capacity")
     q.add_argument("--min-gpu-gb", type=float, default=0, help="memory of one GPU"); q.add_argument("--gpus", type=int); q.add_argument("--arch", help="x86_64 or arm64")
     q.add_argument("--max-usd", type=float, help="also show how many hours this buys")
     add("images", cmd_images, "machine images"); add("filesystems", cmd_filesystems, "persistent filesystems")
-    q = add("launch", cmd_launch, "start an instance with a time and cost limit, wait until ssh works"); q.add_argument("type"); limits(q)
-    q.add_argument("--region"); q.add_argument("--image", help="family, name or id; default: the provider's own"); q.add_argument("--filesystem")
-    q.add_argument("--wait-capacity", type=float, default=0, metavar="MIN"); q.add_argument("--boot-minutes", type=float, default=20)
+    def renting(q):
+        q.add_argument("--auto", action="store_true", help="no OK from the user: allowed only inside the limits in 'prefs'")
+        q.add_argument("--region"); q.add_argument("--image", help="family, name or id; default: the provider's own"); q.add_argument("--filesystem")
+        q.add_argument("--wait-capacity", type=float, default=0, metavar="MIN"); q.add_argument("--boot-minutes", type=float, default=20)
+    q = add("launch", cmd_launch, "start an instance with a time and cost limit, wait until ssh works"); q.add_argument("type"); limits(q); renting(q)
+    def from_recipe(q): q.add_argument("recipe", help="gpu-lease.toml, or the folder it is in"); q.add_argument("--variant")
+    q = add("recipe", cmd_recipe, "check a recipe and show what it would do, with prices; starts nothing"); from_recipe(q)
+    q = add("up", cmd_up, "launch, copy the project, set up, check, run, save, terminate: all from a recipe"); from_recipe(q); q.add_argument("type"); limits(q, False); renting(q)
+    q.add_argument("--keep", action="store_true", help="do not terminate after the run")
+    q = add("rerun", cmd_rerun, "copy the project again and run on an instance that is already up"); from_recipe(q); q.add_argument("name"); q.add_argument("--from", dest="start", choices=recipe.STAGES, default="setup")
+    q.add_argument("--keep", action="store_true", help="do not terminate after the run")
     q = add("adopt", cmd_adopt, "put a limit on an instance that was started by hand"); q.add_argument("id"); limits(q)
     q = add("job", cmd_job, "start a detached command on the instance"); q.add_argument("name"); q.add_argument("command"); q.add_argument("--dir", default=".")
     q.add_argument("--then-finish", action="store_true", help="save results and terminate when it ends"); q.add_argument("--discard", action="store_true"); q.add_argument("--force", action="store_true")
@@ -528,10 +694,18 @@ def main():
     q = add("pull", cmd_pull, "copy the result folders now and check them"); q.add_argument("name"); q.add_argument("--add", action="append", default=[], metavar="REMOTE=LOCAL")
     q.add_argument("--no-copy", action="store_true", help="only register"); q.add_argument("--minutes", type=float, default=30)
     q = add("extend", cmd_extend, "move the limit; needs the user's OK"); q.add_argument("name"); q.add_argument("--hours", type=float, required=True); q.add_argument("--max-usd", type=float, required=True, help="new total")
+    q.add_argument("--auto", action="store_true", help="inside the limits in 'prefs', for rentals started with --auto")
+    q = add("prefs", cmd_prefs, "show or change the user's preferences for cloud runs"); q.add_argument("--total", type=float, help="US dollars that may be spent without asking, over all rentals")
+    q.add_argument("--days", type=float, help="how long that holds (default 7)"); q.add_argument("--per-rental", type=float); q.add_argument("--max-open", type=int, help="rentals at the same time (default 1)")
+    q.add_argument("--ask", action="store_true", help="ask before every launch"); q.add_argument("--types", help="parts of type names, comma-separated: h100,a10; or any"); q.add_argument("--after-job", choices=["terminate", "keep"])
+    q.add_argument("--reserve-minutes", type=float, help="default for launch"); q.add_argument("--note", help="anything else, in words"); q.add_argument("--confirmed", action="store_true", help="save; only after the user said yes to exactly this")
     q = add("finish", cmd_finish, "save results, check them, terminate, confirm"); q.add_argument("name"); q.add_argument("--discard", action="store_true", help="terminate without saving")
     q.add_argument("--minutes", type=float, default=30); q.add_argument("--confirm-minutes", type=float, default=10)
     q = add("status", cmd_status, "what is running, cost, time left; restarts dead watchdogs"); q.add_argument("--quiet", action="store_true", help="print only if something is running or wrong")
     a = p.parse_args()
+    if a.cmd in ("launch", "adopt", "up") and a.reserve_minutes is None:
+        try: a.reserve_minutes = json.loads(PREFS.read_text()).get("reserve", 0)
+        except (OSError, ValueError): a.reserve_minutes = 0
     try: a.f(a)
     except ApiError as e: die(str(e))
 

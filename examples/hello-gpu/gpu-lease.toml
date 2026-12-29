@@ -1,0 +1,11 @@
+# The smallest useful recipe: prints the GPU and measures its memory speed. A few cents.
+name = "hello-gpu"
+setup = "nvidia-smi > /dev/null"
+check = "python3 hello.py --seconds 1"
+run = "python3 hello.py --seconds 10 --out results/hello.json"
+results = ["results"]
+hours = 0.2
+
+[needs]
+gpus = 1
+arch = "x86_64"

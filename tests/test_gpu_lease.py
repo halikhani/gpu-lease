@@ -43,7 +43,7 @@ class Sim:
                 h.out(200, {"data": {"terminated_instances": []}})
         s.srv = ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=s.srv.serve_forever, daemon=True).start()
         s.env = dict(os.environ, PATH=f"{HERE}/bin:" + os.environ["PATH"], GPU_LEASE_LAMBDA_API=f"http://127.0.0.1:{s.srv.server_port}", GPU_LEASE_CONFIG=str(s.d),
-                     GPU_LEASE_STATE=str(s.d / "state"), GPU_LEASE_POLL="0.5", GPU_LEASE_NAP="0.2", GPU_LEASE_SAVE="3", GPU_LEASE_HOLD="3", GPU_LEASE_STOP="1", GPU_LEASE_HTTP_TIMEOUT="2", FAKE_REMOTE=str(s.remote), PYTHONDONTWRITEBYTECODE="1")
+                     GPU_LEASE_STATE=str(s.d / "state"), GPU_LEASE_POLL="0.5", GPU_LEASE_NAP="0.2", GPU_LEASE_SAVE="3", GPU_LEASE_HOLD="3", GPU_LEASE_STOP="2", GPU_LEASE_HTTP_TIMEOUT="2", FAKE_REMOTE=str(s.remote), PYTHONDONTWRITEBYTECODE="1")
     def add(s, i, name): s.inst[i] = {"id": i, "name": name, "ip": "192.0.2.1", "status": "active", "region": {"name": "r1"}, "instance_type": IT}
     def run(s, *a): return subprocess.run([sys.executable, getattr(s, "tool", TOOL), *a], env=s.env, text=True, capture_output=True, timeout=60)
     def launch(s, sec=3600, pull=True, extra=()):
@@ -141,7 +141,7 @@ def limit_stops_writing_job():
     s = Sim(); s.launch(sec=12); s.run("job", s.name, "trap 'echo safe > res/checkpoint; exit 0' TERM; while :; do date +%N >> res/log; sleep 0.02; done"); assert s.closed() and not s.up()
     assert "results saved" in s.leases()[0]["reason"], s.leases(); assert (s.d / "out/checkpoint").read_text() == "safe\n" and (s.d / "out/log").read_bytes() == (s.remote / "res/log").read_bytes()
 def limit_kills_stubborn_job():
-    s = Sim(); s.launch(sec=15); s.run("job", s.name, "trap '' TERM; while :; do date +%N >> res/log; sleep 0.02; done"); assert s.closed() and not s.up()
+    s = Sim(); s.env["GPU_LEASE_SAVE"] = "6"; s.launch(sec=22); s.run("job", s.name, "trap '' TERM; while :; do date +%N >> res/log; sleep 0.02; done"); assert s.closed() and not s.up()
     assert "results saved" in s.leases()[0]["reason"] and "was killed" in (s.d / "state/events.log").read_text(), s.leases()
 def reserve_time():
     s = Sim(); assert s.launch(extra=["--reserve-minutes", "90"]).returncode == 1 and s.launches == 0
@@ -158,13 +158,63 @@ def types_filters():
         for no in (["--min-gpu-gb", "25"], ["--gpus", "2"], ["--arch", "arm64"]): assert "nothing fits" in s.run("types", *no).stdout, no
     finally: IT.clear(); IT.update(old)
     assert "gpu_1x_x" in s.run("types", "--min-gpu-gb", "80").stdout            # unknown size: shown
+def prefs_limits():
+    s = Sim(); auto = lambda h, *x: s.run("launch", "gpu_1x_x", "--auto", "--max-hours", str(h), "--max-usd", "99", "--ssh-key", str(s.d / "id"), "--pull", f"res={s.d}/out", *x)     # $4/h
+    def prefs(*a): r = s.run("prefs", *a, "--confirmed"); assert r.returncode == 0 and "SAVED" in r.stdout, r
+    assert auto(1).returncode == 5 and s.launches == 0; r = s.run("prefs", "--total", "9"); assert "NOT SAVED" in r.stdout and not (s.d / "prefs.json").exists() and auto(1).returncode == 5, r
+    prefs("--total", "10", "--per-rental", "6", "--types", "1x_x"); assert auto(2).returncode == 5 and auto(1, "--reserve-minutes", "60").returncode == 5 and s.launches == 0
+    assert auto(1).returncode == 0 and s.launches == 1; r = auto(1); assert r.returncode == 5 and "already open" in r.stderr, r
+    n = s.leases()[0]["name"]; assert s.run("extend", n, "--hours", "1", "--max-usd", "99", "--auto").returncode == 5; assert s.run("extend", n, "--hours", "0.4", "--max-usd", "99", "--auto").returncode == 0
+    assert "$5.60 spent" in s.run("prefs").stdout, s.run("prefs"); s.run("finish", n); assert not s.up() and "$0.0" in s.run("prefs").stdout
+    prefs("--total", "10", "--max-open", "3"); codes = [auto(1.2).returncode for _ in range(3)]; assert codes == [0, 0, 5] and s.launches == 3, codes      # 4.80 + 4.80, then too much
+    prefs("--types", "h100"); o = s.run("prefs").stdout; assert "$9.60 spent" in o and "h100" in o, o                         # other changes keep the count
+    prefs("--ask"); o = s.run("prefs").stdout; assert "ask every time" in o and "h100" in o and auto(1).returncode == 5 and s.launches == 3, o
+    for l in s.leases(): s.run("finish", l["name"])
+    assert not s.up()
+def prefs_defaults_and_end():
+    s = Sim(nocap=1); s.run("prefs", "--total", "5", "--reserve-minutes", "6", "--after-job", "keep", "--note", "no arm", "--confirmed"); f = s.d / "prefs.json"; o = s.run("prefs").stdout; assert "keep the instance" in o and "no arm" in o, o
+    a = ["launch", "gpu_1x_x", "--auto", "--max-hours", "1", "--max-usd", "9", "--ssh-key", str(s.d / "id")]; assert s.run(*a).returncode == 1 and s.launches == 0       # nothing to save: refused
+    a += ["--pull", f"res={s.d}/out"]; r = s.run(*a); assert r.returncode == 0 and s.launches == 2 and s.leases()[0]["reserve"] == 6, r; s.run("finish", s.leases()[0]["name"]); assert not s.up()
+    f.write_text(json.dumps(dict(json.loads(f.read_text()), until=1))); r = s.run(*a); assert r.returncode == 5 and "ended" in r.stderr and "ENDED" in s.run("prefs").stdout, r
+def limit_waits_for_child():
+    """The program that saves is a child of the job's shell, and needs a moment after the signal."""
+    s = Sim(); s.launch(sec=15); (s.remote / "p.py").write_text("import signal, sys, time\ndef f(*a): time.sleep(1); open('res/ck', 'w').write('safe'); sys.exit(0)\nsignal.signal(15, f)\nwhile 1: time.sleep(.1)")
+    s.run("job", s.name, "python3 p.py; true"); assert s.closed() and not s.up(); assert (s.d / "out/ck").read_text() == "safe" and "was killed" not in (s.d / "state/events.log").read_text()
+def wait_through_the_limit():
+    s = Sim(); s.launch(sec=14); s.run("job", s.name, "sleep 60", "--then-finish"); w = s.run("wait", s.name); assert "closed" in w.stdout and "STILL RUNNING" not in w.stdout and not s.up(), w
+def failed_job_without_results():
+    s = Sim(); s.launch(); (s.remote / "res/a.txt").unlink(); s.run("job", s.name, "exit 3", "--then-finish"); assert s.closed() and not s.up() and "exit code 3" in s.leases()[0]["reason"]
+def project(s, extra="", **kv):
+    p = s.d / "My Proj"; p.mkdir(); (p / "code.txt").write_text("v1"); (p / ".env").write_text("SECRET"); (p / "out").mkdir(); (p / "out/old").write_text("old"); (s.d / "data").mkdir(); (s.d / "data/d.txt").write_text("d")
+    kv = {"setup": "echo ready > .ready", "check": "test -e .ready", "run": "echo $MODE $(cat code.txt in/d.txt) > out/r.txt", **kv}
+    (p / "gpu-lease.toml").write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in kv.items()) + 'env = "export MODE=fast"\nresults = ["out"]\ncopy = [".", {from = "../data", to = "in"}]\n' + extra); return p
+UP = ["--max-hours", "1", "--max-usd", "9", "--ssh-key"]
+def recipe_up():
+    s = Sim(); p = project(s, '[needs]\ngpus = 1\n[variants.slow]\nrun = "echo slow > out/r.txt"\n'); o = s.run("recipe", str(p)); assert o.returncode == 0 and "my-proj" in o.stdout and "copy: 3 files" in o.stdout and "gpu_1x_x" in o.stdout and s.launches == 0, o
+    for v, want in ((), "fast v1d\n"), (("--variant", "slow"), "slow\n"):
+        old = {l["name"] for l in s.leases()}; r = s.run("up", str(p), "gpu_1x_x", *UP, str(s.d / "id"), *v); assert r.returncode == 0, r
+        n = next(l["name"] for l in s.leases() if l["name"] not in old); assert "closed" in s.run("wait", n).stdout and not s.up(); assert (p / f"cloud-results/{n}/out/r.txt").read_text() == want
+        assert not (p / f"cloud-results/{n}/out/old").exists() and not (s.remote / "my-proj/.env").exists(); shutil.rmtree(s.remote / "my-proj")
+def recipe_failure_and_rerun():
+    s = Sim(); s.env["GPU_LEASE_HOLD"] = "30"; p = project(s, check="grep -q v2 code.txt"); r = s.run("up", str(p), "gpu_1x_x", *UP, str(s.d / "id")); assert r.returncode == 0, r; n = s.leases()[0]["name"]
+    w = s.run("wait", n).stdout; assert "exit code 82" in w and "check FAILED" in w and s.up(), w
+    time.sleep(1.1); (p / "code.txt").write_text("v2"); r = s.run("rerun", str(p), n, "--from", "check"); assert r.returncode == 0 and "setup ->" not in r.stdout, r; w = s.run("wait", n); assert "closed" in w.stdout and not s.up(), (r, w, s.launches, (s.d / "state/events.log").read_text()); assert s.launches == 1
+    assert (p / f"cloud-results/{n}/out/r.txt").read_text() == "fast v2d\n"
+def recipe_mistakes():
+    s = Sim(); p = project(s); f = p / "gpu-lease.toml"; good = f.read_text(); up = lambda: s.run("up", str(p), "gpu_1x_x", *UP, str(s.d / "id"))
+    for bad, msg in ((good + 'rnu = "x"', "unknown entry"), (good.replace('["out"]', '["../out"]'), "inside the project"), (good.replace("../data", "../nope"), "not there"), (good.replace("../data", "~/.ssh"), "refusing"),
+                     (good.replace("run =", "#run ="), "missing"), (good + '[needs]\ngpus = 8\n', "")):
+        f.write_text(bad); r = up(); assert r.returncode == 1 and msg in r.stderr or not msg, (r, msg)
+        if not msg: s.run("finish", s.leases()[0]["name"], "--discard")          # GPU count unknown in this fake: let through
+        else: assert s.launches == 0
+    f.write_text(good + '[needs]\ntypes = ["h100"]\n'); k = s.launches; r = up(); assert r.returncode == 1 and "only for types" in r.stderr and s.launches == k, r
 def key_exposed():
     s = Sim(); os.chmod(s.d / "lambda_cloud.key", 0o644); r = s.launch(); assert r.returncode == 1 and "chmod" in r.stderr and "SECRETKEY" not in r.stdout + r.stderr
-tests = [v for k, v in list(globals().items()) if callable(v) and getattr(v, "__module__", "") == "__main__" and k != "Sim"]
+tests = [v for k, v in list(globals().items()) if callable(v) and getattr(v, "__module__", "") == "__main__" and k not in ("Sim", "project")]
 def go(t):
     try: t(); return f"ok   {t.__name__}"
     except Exception: return f"FAIL {t.__name__}\n" + traceback.format_exc()[-900:]
 t0 = time.time()
-with ThreadPoolExecutor(8) as ex: res = list(ex.map(go, tests)); print(*res, sep="\n")
+with ThreadPoolExecutor(8) as ex: res = list(ex.map(go, [t for t in tests if not sys.argv[1:] or t.__name__ in sys.argv[1:]])); print(*res, sep="\n")
 print(f"{time.time() - t0:.0f} s")
 sys.exit(any(x.startswith("FAIL") for x in res))
