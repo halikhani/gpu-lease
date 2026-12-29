@@ -18,7 +18,7 @@ Each instance has a lease (time limit, cost limit, result folders) and a detache
 
 ## Steps
 1. Prepare everything first (code, rehearsal, sizes to copy): the clock costs money.
-2. `$GL status`, then `$GL types h100`. No capacity: `--wait-capacity MIN`.
+2. `$GL status`, then choose the type (next section). No capacity: `--wait-capacity MIN`.
 3. After the OK, in the background (booting takes minutes):
    `$GL launch TYPE --max-hours 3 --max-usd 12 --name e9 --pull project/results/e9=results/e9`
    It prints `READY <name> H=ubuntu@<ip>`. Options: `--region`, `--image` (see `images`; default: the provider's own), `--filesystem` (tied to its region).
@@ -26,6 +26,18 @@ Each instance has a lease (time limit, cost limit, result folders) and a detache
 5. `$GL job NAME 'bash run.sh' --dir project --then-finish`: runs detached, log in `~/gpu_lease_job.log` there. Leave out `--then-finish` if you must look at the results before the instance goes.
 6. `$GL wait NAME` in the background tells you when the job ends. Do not poll.
 7. `$GL finish NAME`: copies, compares checksums, terminates, waits until that is confirmed. If the copy fails, or a result folder is missing or empty, it does not terminate.
+
+## Choosing the type
+If the user named one, use it; say so if it clearly does not fit. Otherwise estimate, then compare what is free now.
+1. **Memory of one GPU.** Best is a measured peak (an earlier run, or `nvidia-smi` on a local GPU). Otherwise estimate and add 20-30%:
+   - inference: parameters x bytes each (fp16 2, int8 1, int4 0.5), plus KV cache and activations, which grow with batch and context;
+   - full training with Adam: roughly 16 bytes per parameter, plus activations; LoRA: the weights plus a little, plus activations.
+   - Several models at once: add them up.
+2. **Hard needs.** x86_64 or arm64 (GH200 is arm64: many wheels and images do not work), a GPU feature such as MIG (A100 and H100 have it, A10 does not), disk for data and checkpoints, CPU count, the exact GPU if results must be comparable. Several GPUs only if the code uses them.
+3. **Time.** From an earlier run, scaled with care. Add setup and copying. With no basis, say so and propose a short pilot on the cheapest type that fits.
+4. `$GL types --min-gpu-gb 40 --gpus 1 --max-usd 10` lists what is free now, and the hours the budget buys.
+5. **Pick the lowest total cost (price x hours), not the lowest price per hour**, among those that fit with margin. Do not pay for a bigger GPU without a reason.
+6. In the request for the OK, give the pick, the estimate and what it is based on (measured or guessed), and the next best option with its cost.
 
 ## Know this
 - 10 minutes before the limit (later on short leases, earlier for large results) the watchdog sends the `job` SIGTERM, kills it after 60 s, makes the final checked copy and terminates. Plan the work to end before that, and let long jobs write a checkpoint on SIGTERM. Work started by plain ssh is not stopped, so its files may still be changing.

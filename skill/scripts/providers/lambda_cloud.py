@@ -1,5 +1,5 @@
 """Lambda On-Demand Cloud. API: https://docs.lambda.ai/api/cloud"""
-import os, secrets, urllib.parse
+import os, re, secrets, urllib.parse
 from . import ApiError, NoCapacity, Provider
 
 API = os.environ.get("GPU_LEASE_LAMBDA_API", "https://cloud.lambda.com") + "/api/v1"
@@ -18,8 +18,13 @@ class PROVIDER(Provider):
                 "type": t["name"], "region": i["region"]["name"], "cents": t["price_cents_per_hour"]}
 
     def types(self):
-        return [{"name": n, "about": t["instance_type"]["description"], "cents": t["instance_type"]["price_cents_per_hour"], "arch": t["instance_type"]["architecture"],
-                 "regions": [r["name"] for r in t["regions_with_capacity_available"]]} for n, t in self.call("GET", "/instance-types")["data"].items()]
+        out = []
+        for n, t in self.call("GET", "/instance-types")["data"].items():
+            it = t["instance_type"]; sp = it.get("specs", {}); gb = re.search(r"(\d+) ?GB", it["gpu_description"])      # the API gives GPU memory only as text
+            out.append({"name": n, "about": it["description"], "cents": it["price_cents_per_hour"], "arch": it["architecture"], "gpus": sp.get("gpus"),
+                        "gpu_gb": int(gb[1]) if gb else None, "vcpus": sp.get("vcpus"), "ram_gb": sp.get("memory_gib"), "disk_gb": sp.get("storage_gib"),
+                        "regions": [r["name"] for r in t["regions_with_capacity_available"]]})
+        return out
 
     def instances(self):
         out, tok = [], None

@@ -36,7 +36,8 @@ class Provider:
     name = label = console = ""
     _key = None
 
-    def types(self): raise NotImplementedError                 # [{name, about, cents, arch, regions: [with free capacity]}]
+    def types(self): raise NotImplementedError                 # [{name, about, cents, arch, regions: [with free capacity]}];
+    # also gpus, gpu_gb (per GPU), vcpus, ram_gb, disk_gb, or None where unknown
     def instances(self): raise NotImplementedError             # every instance that is not terminated
     def get(self, iid): raise NotImplementedError              # the instance, or None ONLY when it is certainly gone
     def launch(self, name, type, region, key, image, filesystem, deadline): raise NotImplementedError   # id. NoCapacity if full

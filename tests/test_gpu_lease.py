@@ -151,6 +151,13 @@ def reserve_ends():
 def large_results_early():
     s = Sim(); s.env["GPU_LEASE_MB_PER_S"] = "0.000001"; s.launch(sec=14); s.run("job", s.name, "sleep 60"); assert s.until(lambda: (s.d / "out/a.txt").exists()); e = (s.d / "state/events.log").read_text()
     assert "first version while the job runs" in e and "nearly up" not in e, e; assert s.closed() and not s.up() and "results saved" in s.leases()[0]["reason"]
+def types_filters():
+    s = Sim(); old = dict(IT); IT.update(gpu_description="X (24 GB PCIe)", specs={"gpus": 1, "vcpus": 30, "memory_gib": 200, "storage_gib": 1000})
+    try:
+        o = s.run("types", "--min-gpu-gb", "24", "--gpus", "1", "--max-usd", "10").stdout; assert "1x24GB" in o and "2.5h for $10" in o, o
+        for no in (["--min-gpu-gb", "25"], ["--gpus", "2"], ["--arch", "arm64"]): assert "nothing fits" in s.run("types", *no).stdout, no
+    finally: IT.clear(); IT.update(old)
+    assert "gpu_1x_x" in s.run("types", "--min-gpu-gb", "80").stdout            # unknown size: shown
 def key_exposed():
     s = Sim(); os.chmod(s.d / "lambda_cloud.key", 0o644); r = s.launch(); assert r.returncode == 1 and "chmod" in r.stderr and "SECRETKEY" not in r.stdout + r.stderr
 tests = [v for k, v in list(globals().items()) if callable(v) and getattr(v, "__module__", "") == "__main__" and k != "Sim"]

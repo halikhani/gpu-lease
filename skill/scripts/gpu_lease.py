@@ -299,9 +299,14 @@ def cmd_setup(a):
 
 
 def cmd_types(a):
-    for t in sorted(provider(a).types(), key=lambda t: t["cents"]):
-        if a.filter.lower() in (t["name"] + t["about"]).lower() and (t["regions"] or a.all):
-            print(f"{t['name']:30} ${t['cents'] / 100:6.2f}/h  {t['about']:32} {', '.join(t['regions']) or 'NO CAPACITY'}")
+    def fits(t):                              # an unknown size is shown, never hidden
+        return ((t["regions"] or a.all) and a.filter.lower() in (t["name"] + t["about"]).lower() and (t.get("gpu_gb") or 1e9) >= a.min_gpu_gb
+                and (not a.gpus or t.get("gpus") in (None, a.gpus)) and (not a.arch or t["arch"] == a.arch))
+    found = sorted(filter(fits, provider(a).types()), key=lambda t: t["cents"])
+    for t in found:
+        size = f"{t.get('gpus') or '?'}x{t.get('gpu_gb') or '?'}GB {t.get('vcpus') or '?'}cpu {t.get('ram_gb') or '?'}GB-ram {t.get('disk_gb') or '?'}GB-disk {t['arch']}"
+        print(f"{t['name']:28} ${t['cents'] / 100:6.2f}/h  {t['about']:32} {size:52}" + (f" {a.max_usd * 100 / t['cents']:5.1f}h for ${a.max_usd:g} " if a.max_usd else " ") + (", ".join(t["regions"]) or "NO CAPACITY"))
+    if not found: print("nothing fits" + ("" if a.all else "; --all also shows types with no free capacity"))
 
 
 def cmd_images(a):
@@ -510,6 +515,8 @@ def main():
         q.add_argument("--ssh-key", default="~/.ssh/id_ed25519")
     add("setup", cmd_setup, "store the API key (run by the user, in their own terminal)")
     q = add("types", cmd_types, "prices and free capacity now"); q.add_argument("filter", nargs="?", default=""); q.add_argument("--all", action="store_true", help="also types with no capacity")
+    q.add_argument("--min-gpu-gb", type=float, default=0, help="memory of one GPU"); q.add_argument("--gpus", type=int); q.add_argument("--arch", help="x86_64 or arm64")
+    q.add_argument("--max-usd", type=float, help="also show how many hours this buys")
     add("images", cmd_images, "machine images"); add("filesystems", cmd_filesystems, "persistent filesystems")
     q = add("launch", cmd_launch, "start an instance with a time and cost limit, wait until ssh works"); q.add_argument("type"); limits(q)
     q.add_argument("--region"); q.add_argument("--image", help="family, name or id; default: the provider's own"); q.add_argument("--filesystem")

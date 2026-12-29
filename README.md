@@ -19,12 +19,12 @@ mkdir -p ~/.claude/skills && ln -s "$PWD/gpu-lease/skill" ~/.claude/skills/gpu-l
 python3 ~/.claude/skills/gpu-lease/scripts/gpu_lease.py setup     # asks for the API key, hidden
 ```
 
-Then ask Claude for what you need, for example "run this benchmark on a rented H100, at most $10". The skill tells it to ask you before every launch.
+Then ask Claude for what you need, for example "run this benchmark on a rented H100, at most $10". If you do not name a GPU, it estimates the memory and time the job needs and suggests the cheapest free type that fits, with its reasons. It asks you before every launch.
 
 ## Without an agent
 ```bash
 GL=~/.claude/skills/gpu-lease/scripts/gpu_lease.py
-$GL types h100
+$GL types --min-gpu-gb 40 --gpus 1 --max-usd 10     # what is free now, and the hours that buys
 $GL launch TYPE --max-hours 2 --max-usd 8 --name test --pull project/results=results/run1
 # copy your code with rsync, then:
 $GL job NAME 'bash run.sh' --dir project --then-finish
